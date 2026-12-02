@@ -51,3 +51,70 @@ curl -sS -X POST "$BASE/artifacts" -H 'Content-Type: application/json' \
   -d "{\"cache_key\": \"app-linux-x64\", \"content_b64\": \"$(b64 'app-built-with-sdk-v2')\", \"dependencies\": [$SDK2_ID]}"; echo
 curl -sS "$BASE/cache/sdk-linux-x64"; echo
 curl -sS "$BASE/cache/app-linux-x64"; echo
+
+# ---------------------------------------------------------------------------
+# 双流水线独立构建核验
+# ---------------------------------------------------------------------------
+VID="demo-verify-$(date +%s)"
+VERIFY_CONTENT='release-binary-v1'
+VERIFY_SHA=$(printf '%s' "$VERIFY_CONTENT" | sha256sum | cut -d' ' -f1)
+
+step "9. 核验 $VID: 流水线 A 先交制品内容 (只到一份 -> 202 pending)"
+curl -sS -X PUT "$BASE/verifications/$VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"release/linux-x64\", \"dependencies\": [$SDK2_ID], \
+\"content_b64\": \"$(b64 "$VERIFY_CONTENT")\", \"party\": \"pipeline-a\"}" \
+  -w '\nHTTP %{http_code}\n'
+
+step "10. 流水线 A 重报原数据 (幂等, 仍 202 pending); 改报不同内容会被 409 拒收"
+curl -sS -X PUT "$BASE/verifications/$VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"release/linux-x64\", \"dependencies\": [$SDK2_ID], \
+\"content_b64\": \"$(b64 "$VERIFY_CONTENT")\", \"party\": \"pipeline-a\"}" \
+  -w '\nHTTP %{http_code}\n'
+curl -sS -X PUT "$BASE/verifications/$VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"release/linux-x64\", \"dependencies\": [$SDK2_ID], \
+\"content_b64\": \"$(b64 'tampered-binary')\"}" \
+  -w '\nHTTP %{http_code}\n'
+
+step "11. 流水线 B 报独立重建所得 SHA-256 ($VERIFY_SHA), 摘要一致 -> 200 published"
+PUBLISHED=$(curl -sS -X PUT "$BASE/verifications/$VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"release/linux-x64\", \"dependencies\": [$SDK2_ID], \
+\"sha256\": \"$VERIFY_SHA\", \"party\": \"pipeline-b\"}" -w '\n%{http_code}')
+echo "$PUBLISHED"
+ARTIFACT_ID=$(printf '%s' "$PUBLISHED" | head -n1 \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifact_id"])')
+
+step "12. 发布后任一方重报都返回原制品编号 $ARTIFACT_ID, 且共享缓存已写入"
+curl -sS -X PUT "$BASE/verifications/$VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"release/linux-x64\", \"dependencies\": [$SDK2_ID], \
+\"sha256\": \"$VERIFY_SHA\"}"; echo
+curl -sS "$BASE/cache/release/linux-x64"; echo
+
+step "13. 反例一: 两方缓存键对不上 -> 409 拒收后到的报送, 轮次保留可继续"
+curl -sS -X PUT "$BASE/verifications/${VID}-badkey" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"key-from-a\", \"dependencies\": [], \
+\"content_b64\": \"$(b64 "$VERIFY_CONTENT")\"}" >/dev/null
+curl -sS -X PUT "$BASE/verifications/${VID}-badkey" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"key-from-b\", \"dependencies\": [], \"sha256\": \"$VERIFY_SHA\"}" \
+  -w '\nHTTP %{http_code}\n'
+
+step "14. 反例二: 重建摘要与实际内容不符 -> failed(digest_mismatch), 本轮不写缓存"
+curl -sS -X PUT "$BASE/verifications/${VID}-badsum" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"never-published\", \"dependencies\": [], \
+\"content_b64\": \"$(b64 "$VERIFY_CONTENT")\"}" >/dev/null
+curl -sS -X PUT "$BASE/verifications/${VID}-badsum" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"never-published\", \"dependencies\": [], \
+\"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"}" \
+  -w '\nHTTP %{http_code}\n'
+curl -sS "$BASE/cache/never-published"; echo
+
+step "15. 反例三: 核验等待期间依赖 $SDK2_ID 被撤回 -> 发布时依赖已失效, 拒绝写缓存"
+REVOKE_VID="${VID}-revoked"
+curl -sS -X PUT "$BASE/verifications/$REVOKE_VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"blocked-by-revoke\", \"dependencies\": [$SDK2_ID], \
+\"content_b64\": \"$(b64 "$VERIFY_CONTENT")\"}" >/dev/null
+curl -sS -X POST "$BASE/artifacts/$SDK2_ID/revoke"; echo
+curl -sS -X PUT "$BASE/verifications/$REVOKE_VID" -H 'Content-Type: application/json' \
+  -d "{\"cache_key\": \"blocked-by-revoke\", \"dependencies\": [$SDK2_ID], \
+\"sha256\": \"$VERIFY_SHA\"}" -w '\nHTTP %{http_code}\n'
+curl -sS "$BASE/cache/blocked-by-revoke"; echo
+
